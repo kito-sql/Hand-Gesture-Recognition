@@ -35,7 +35,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import subprocess
 import sys
 import threading
 from typing import List, Optional, Tuple
@@ -46,7 +45,6 @@ from typing import List, Optional, Tuple
 if sys.platform != "win32":
     # XDG_RUNTIME_DIR: required by Wayland/XWayland; root's dir is /run/user/0
     if "XDG_RUNTIME_DIR" not in os.environ:
-        import pwd
         uid = os.getuid()
         os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
     # Target XWayland (xcb) — compatible with both pure-X11 and Wayfire/Wayland
@@ -128,12 +126,44 @@ class _WSThread(QThread):
     def __init__(self) -> None:
         super().__init__()
         self._stop = threading.Event()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._ws = None  # currently-active connection, if any
 
     def stop(self) -> None:
         self._stop.set()
 
+    def send_geometry(self, w: int, h: int) -> None:
+        """
+        Push the Qt-verified screen geometry to gesture_engine.py.
+
+        This is the authoritative geometry path: the engine's own OS-level
+        detection (ctypes.windll) only works on Windows and is a no-op on
+        this Raspberry Pi/Linux deployment, so it relies entirely on us for
+        correct width/height. Safe to call from the Qt (main) thread — hands
+        off to the background asyncio loop via run_coroutine_threadsafe.
+        """
+        if self._loop is None:
+            return
+        payload = json.dumps({"type": "geometry", "width": int(w), "height": int(h)})
+        try:
+            asyncio.run_coroutine_threadsafe(self._send(payload), self._loop)
+        except RuntimeError:
+            pass  # loop not running yet / already closed
+
+    async def _send(self, payload: str) -> None:
+        if self._ws is not None:
+            try:
+                await self._ws.send(payload)
+            except Exception:
+                pass
+
     def run(self) -> None:
-        asyncio.run(self._main())
+        self._loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self._loop)
+        try:
+            self._loop.run_until_complete(self._main())
+        finally:
+            self._loop.close()
 
     async def _main(self) -> None:
         while not self._stop.is_set():
@@ -144,6 +174,7 @@ class _WSThread(QThread):
                     ping_interval=5,
                     ping_timeout=10,
                 ) as ws:
+                    self._ws = ws
                     self.connection_changed.emit(True)
                     async for raw in ws:
                         if self._stop.is_set():
@@ -154,6 +185,8 @@ class _WSThread(QThread):
                             pass
             except Exception:
                 pass  # reconnect silently
+            finally:
+                self._ws = None
 
             self.connection_changed.emit(False)
 
@@ -189,12 +222,26 @@ class OverlayWindow(QWidget):
         # Belt-and-suspenders: Qt's own event passthrough (covers XWayland edge cases)
         self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self.showFullScreen()
-        # Use the actual primary screen geometry — works on any resolution/Pi display
-        screen_geo = QApplication.primaryScreen().geometry()
+        # Use the actual primary screen geometry — works on any resolution/Pi display.
+        # This (Qt/XCB) is the RELIABLE cross-platform geometry source — unlike
+        # gesture_engine.py's ctypes.windll path, which only works on Windows.
+        self._screen = QApplication.primaryScreen()
+        screen_geo = self._screen.geometry()
         self.setGeometry(screen_geo)
         self.raise_()
+        # QScreen.geometryChanged fires when the physical display resolution or
+        # rotation changes — NOT when this window is moved/resized.  Connecting
+        # to QWidget.geometryChanged instead would create a feedback loop:
+        # setGeometry() → geometryChanged → setGeometry() → …
+        self._screen.geometryChanged.connect(self._on_screen_geometry_changed)
+        # Debounce: rapid geometry signals (e.g. during rotation animation) are
+        # collapsed into one update sent 250 ms after the last signal fires.
+        self._geo_debounce = QTimer(self)
+        self._geo_debounce.setSingleShot(True)
+        self._geo_debounce.timeout.connect(self._flush_geometry_update)
+        self._pending_geo = None   # (w, h) to send once debounce fires
 
-        # ── State ─────────────────────────────────────────────────────────
+        # ── State ─────────────────────────────────────────────────────
         self._landmarks:      List[List[float]] = []
         self._hand_detected:  bool              = False
         self._gesture:        str               = "NONE"
@@ -203,11 +250,23 @@ class OverlayWindow(QWidget):
         self._cursor_y:       int               = 0
         self._connected:      bool              = False
         self._dwell_progress: float             = 0.0   # 0.0 → 1.0 charging arc
+        self._depth_z:        float             = 1.0   # physical depth scale factor
+
+        # Engine-broadcast pixel-per-normalised-unit scales.
+        # These incorporate both display resolution AND the active camera crop,
+        # so the overlay never has to compute any geometry itself.
+        # Fallback = window dimensions (no crop assumed) until first WS frame.
+        self._engine_scale_x: float = float(self.width())
+        self._engine_scale_y: float = float(self.height())
+        # Raw display dims kept for legacy fallback initialisation only.
+        self._engine_w: int = self.width()
+        self._engine_h: int = self.height()
 
         # Animation
         self._fade_alpha:         float = 0.0   # hand skeleton opacity
         self._click_pulse:        float = 0.0   # burst ring when click fires
         self._ghost_protect:      int   = 0     # frames to ignore hand_detected=False after click
+        self._new_data:           bool  = False # track if new data arrived
 
         # Background-adaptive skeleton colours (updated each paint cycle)
         self._bg_luminance: float = 0.0   # 0 = black, 1 = white
@@ -235,6 +294,30 @@ class OverlayWindow(QWidget):
 
     def _on_connect(self, connected: bool) -> None:
         self._connected = connected
+        if connected:
+            # The engine starts with a hardcoded placeholder and cannot
+            # reliably detect the real screen itself on this platform — send
+            # it the true geometry the instant we (re)connect.
+            geo = self._screen.geometry()
+            self._ws.send_geometry(geo.width(), geo.height())
+
+    def _on_screen_geometry_changed(self, geo) -> None:
+        """Fires on QScreen rotation / resolution change (not on window resize).
+        Debounced 250 ms so rapid intermediate states during a rotation
+        animation are not forwarded to the engine.
+        """
+        self._pending_geo = (geo.width(), geo.height())
+        self._geo_debounce.start(250)   # restart timer; fires 250 ms after last signal
+
+    def _flush_geometry_update(self) -> None:
+        """Called once, 250 ms after the last geometryChanged signal."""
+        if self._pending_geo is None:
+            return
+        w, h = self._pending_geo
+        self._pending_geo = None
+        geo = self._screen.geometry()   # re-read for final stable value
+        self.setGeometry(geo)
+        self._ws.send_geometry(geo.width(), geo.height())
 
     def _on_data(self, data: dict) -> None:
         prev_state            = self._cursor_state
@@ -245,12 +328,33 @@ class OverlayWindow(QWidget):
         self._cursor_x        = data.get("x", 0)
         self._cursor_y        = data.get("y", 0)
         self._dwell_progress  = data.get("dwell_progress", 0.0)
+        self._depth_z         = data.get("depth_z", 1.0)
+        # Receive the complete mapping contract from the engine.
+        # scale_x / scale_y already embed both display resolution and active crop,
+        # so the overlay applies them directly without any geometry computation.
+        self._engine_scale_x  = data.get("scale_x",   self._engine_scale_x)
+        self._engine_scale_y  = data.get("scale_y",   self._engine_scale_y)
+        self._engine_rotation = data.get("rotation",  getattr(self, "_engine_rotation", 0))
+        self._cam_aspect      = data.get("cam_aspect", getattr(self, "_cam_aspect", 1.333))
+        # These now just echo back the geometry WE already pushed to the engine,
+        # but with one critical exception: XWayland lies about screen dimensions
+        # on rotated Raspberry Pi displays, reporting landscape (e.g. 1920x1080).
+        # The engine detects this and forces portrait (1080x1920). If the engine
+        # corrects our geometry to portrait, we must force-resize our window so 
+        # the transparent overlay isn't cropped.
+        self._engine_w = data.get("screen_width", data.get("display_w", self._engine_w))
+        self._engine_h = data.get("screen_height", data.get("display_h", self._engine_h))
+        
+        if abs(self._engine_rotation) == 90 and self.width() > self.height():
+            # Force window to portrait if it was erroneously created as landscape
+            self.setGeometry(0, 0, min(self.width(), self.height()), max(self.width(), self.height()))
 
         # Trigger burst animation the moment a click fires
         if self._cursor_state == "CLICK" and prev_state != "CLICK":
             self._click_pulse    = 1.0
             self._ghost_protect  = 20  # ~320 ms guard — covers xdotool disruption window
 
+        self._new_data = True
 
     # ------------------------------------------------------------------
     # Animation tick
@@ -274,30 +378,36 @@ class OverlayWindow(QWidget):
             effective_detected = self._hand_detected
 
         target = 1.0 if effective_detected else 0.0
-        self._fade_alpha  += (target - self._fade_alpha) * FADE_SPEED
-        self._click_pulse  = max(0.0, self._click_pulse - 0.08)
 
-        self.update()  # schedule repaint
+        animating = False
+        if abs(self._fade_alpha - target) > 0.001:
+            self._fade_alpha += (target - self._fade_alpha) * FADE_SPEED
+            animating = True
+        else:
+            self._fade_alpha = target
+
+        if self._click_pulse > 0.0:
+            self._click_pulse = max(0.0, self._click_pulse - 0.08)
+            animating = True
+
+        if animating or self._new_data:
+            self.update()  # schedule repaint
+            self._new_data = False
 
     # ------------------------------------------------------------------
     # Painting
     # ------------------------------------------------------------------
 
     def paintEvent(self, _event) -> None:  # noqa: N802
-        if self._fade_alpha < 0.01:
-            # Nothing visible — skip all drawing
-            if not self._connected:
-                self._draw_status()
+        if self._fade_alpha < 0.01 and self._connected:
+            # Nothing visible and engine is connected — skip all drawing
             return
-
-        w = self.width()
-        h = self.height()
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
 
-        if self._fade_alpha > 0.01 and len(self._landmarks) == 21:
-            self._draw_skeleton(painter, w, h)
+        if self._fade_alpha >= 0.01 and len(self._landmarks) == 21:
+            self._draw_skeleton(painter, self.width(), self.height())
 
         if not self._connected:
             self._draw_status(painter)
@@ -385,8 +495,59 @@ class OverlayWindow(QWidget):
         BLACK_OUT  = QColor(  0,   0,   0, int(210 * alpha))
         WHITE_GLOW = QColor(200, 215, 255, int( 55 * alpha))
 
-        # Pre-compute pixel positions
-        px_lms = [self._lm_to_screen(nx, ny, w, h) for nx, ny in lms]
+        if len(lms) < 21:
+            return
+
+        # ── Proportional Skeleton Mapping ──────────────────────────────────
+        # Anchor at Index Fingertip (LM 8)
+        anchor_norm_x, anchor_norm_y = lms[8][0], lms[8][1]
+        
+        # Lock the drawing anchor exactly to the OS cursor coordinates received from gesture_engine.
+        # This prevents the drawing and the real cursor from drifting apart if there is a mismatch
+        # between the hardcoded resolution in gesture_engine and the actual Qt window size.
+        anchor_screen_x = float(self._cursor_x)
+        anchor_screen_y = float(self._cursor_y)
+        
+        # Auto-scale skeleton: bigger when far, smaller when close.
+        # Power > 1.0 over-compensates the natural landmark compression at distance,
+        # making the skeleton actively grow when the hand moves away from the camera.
+        # depth_z=0.5 (far) → scale ≈ 2.5x  (bigger for visibility)
+        # depth_z=1.0 (cal) → scale = 1.0x   (baseline)
+        # depth_z=2.0 (close)→ scale ≈ 0.4x  (smaller, less intrusive)
+        TARGET_SKEL_SIZE = 1   # Tune this to control overall hand size
+        SKELETON_SCALE = TARGET_SKEL_SIZE / max(0.5, self._depth_z) ** 1.3
+
+        def clamp(v: float, lo: float, hi: float) -> float:
+            return max(lo, min(hi, v))
+
+        # Presentation scale — NOT the cursor's interaction scale (scale_x/scale_y).
+        # Deliberately separate: this controls how big the hand LOOKS, independent
+        # of how sensitive the cursor is. Do not merge these two scales.
+        base_size = min(self._engine_w, self._engine_h)
+        cam_aspect = getattr(self, "_cam_aspect", 1.333)
+        rotation = getattr(self, "_engine_rotation", 0)
+        
+        if abs(rotation) == 90:
+            skel_scale_x = base_size / cam_aspect
+            skel_scale_y = base_size
+        else:
+            skel_scale_x = base_size
+            skel_scale_y = base_size / cam_aspect
+
+        MAX_BONE_PX = base_size * 0.5  # defensive cap against a single bad frame
+
+        px_lms = []
+        for nx, ny in lms:
+            dx_norm = nx - anchor_norm_x
+            dy_norm = ny - anchor_norm_y
+            
+            dx_px = clamp(dx_norm * skel_scale_x * SKELETON_SCALE, -MAX_BONE_PX, MAX_BONE_PX)
+            dy_px = clamp(dy_norm * skel_scale_y * SKELETON_SCALE, -MAX_BONE_PX, MAX_BONE_PX)
+
+            sx = anchor_screen_x - dx_px
+            sy = anchor_screen_y + dy_px
+            
+            px_lms.append(QPointF(sx, sy))
 
         # ── Connection lines — two-pass "glove" rendering ─────────────────
         # Pass 1: thick black stroke  →  the exterior glove surface
@@ -426,9 +587,8 @@ class OverlayWindow(QWidget):
 
         # ── Dwell charging arc on index fingertip (LM 8) ─────────────────
         if len(lms) >= 9:
-            tip_pos = self._lm_to_screen(lms[8][0], lms[8][1], w, h)
+            tip_pos = QPointF(self._cursor_x, self._cursor_y)
             arc_r   = 38                     # radius of the progress ring
-            margin  = arc_r + 1
             rect_x  = int(tip_pos.x() - arc_r)
             rect_y  = int(tip_pos.y() - arc_r)
             rect_d  = arc_r * 2
@@ -472,7 +632,7 @@ class OverlayWindow(QWidget):
 
         # ── CLICK burst ring ──────────────────────────────────────────
         if self._click_pulse > 0.01 and len(lms) >= 9:
-            tip_pos = self._lm_to_screen(lms[8][0], lms[8][1], w, h)
+            tip_pos = QPointF(self._cursor_x, self._cursor_y)
             pulse_r     = 38 + (1.0 - self._click_pulse) * 50
             ring_alpha  = int(self._click_pulse * 220 * alpha)
             # Click burst ring matches the dwell green for visual coherence
@@ -560,6 +720,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-

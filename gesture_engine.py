@@ -406,11 +406,11 @@ class DisplayManager:
             if new_rotation == 0 and self.rotation != 0:
                 new_rotation = self.rotation
 
-        # XWayland handles display rotation by presenting an un-rotated virtual
-        # root window (e.g. 1920x1080) to X11 applications and rotating the 
-        # output at the compositor level. We MUST use these virtual dimensions
-        # directly so pynput/xdotool clicks align with the system cursor.
-        # (Do not swap w and h here).
+        # Wayland geometry bug: under XWayland, the reported dimensions might
+        # STILL be landscape (w > h) even if the screen is physically portrait.
+        # If we successfully resolved a portrait rotation, enforce that h > w.
+        if abs(new_rotation) == 90 and w > h:
+            w, h = h, w
 
         # xrandr already reports swapped dimensions when the display is rotated,
         # so w/h from the overlay are the "visual" dims — use them directly.
@@ -874,22 +874,12 @@ class GestureProcessor:
         # ── 1. Extract and Rotate Landmarks ─────────────────────────────────
         raw_lm_np = np.array([[lm.x, lm.y] for lm in lms], dtype=np.float32)
 
-        _rotation = display_manager.rotation
-        
-        # XWayland applies a rotation to its virtual root when outputting to a 
-        # physically rotated display. To make the hand cursor match physical reality,
-        # we must apply the exact INVERSE rotation to the camera landmarks.
-        if _rotation == -90:
-            # Display rotated 90 CW ("right"). Counter-rotate landmarks 90 CCW.
-            raw_lm_np = raw_lm_np[:, [1, 0]]
-            raw_lm_np[:, 1] = 1.0 - raw_lm_np[:, 1]
-        elif _rotation == 90:
-            # Display rotated 90 CCW ("left"). Counter-rotate landmarks 90 CW.
-            raw_lm_np = raw_lm_np[:, [1, 0]]
-            raw_lm_np[:, 0] = 1.0 - raw_lm_np[:, 0]
-        elif _rotation == 180:
-            # Display inverted.
-            raw_lm_np = 1.0 - raw_lm_np
+        # The OS display is rotated (e.g. 90 or -90), which we use to correctly
+        # map target_width (1080) and target_height (1920).
+        # However, the camera itself is sitting horizontally on top of the monitor.
+        # Therefore, the camera's sensor axes perfectly align with the physical world.
+        # We DO NOT need to mathematically rotate the landmarks.
+        raw_lm_np = raw_lm_np
 
         # Anchor (Index Finger Tip = LM 8)
         raw_x = float(raw_lm_np[8, 0])
