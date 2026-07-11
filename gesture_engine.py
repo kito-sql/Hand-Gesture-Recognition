@@ -95,18 +95,41 @@ log.info("MediaPipe: %s", _api_label)
 # ── pynput — OS mouse control (optional) ─────────────────────────────────
 # ===========================================================================
 
-try:
-    from pynput.mouse import Button as _Button, Controller as _MouseController
-    _PYNPUT_AVAILABLE = True
-    log.info("pynput available — OS mouse control enabled.")
-except ImportError:
-    _PYNPUT_AVAILABLE = False
-    _Button          = None   # type: ignore[assignment]
-    _MouseController = None   # type: ignore[assignment]
-    log.warning(
-        "pynput not installed — OS cursor/click injection disabled.\n"
-        "  Install with:  pip install pynput"
-    )
+class AsyncMouse:
+    def __init__(self):
+        self.x = -1
+        self.y = -1
+        self._lock = threading.Lock()
+        self._new_data = threading.Event()
+        self._proc = None
+        try:
+            if platform.system() != "Windows":
+                self._proc = subprocess.Popen(["xdotool", "-"], stdin=subprocess.PIPE, text=True)
+                threading.Thread(target=self._loop, daemon=True).start()
+        except Exception as e:
+            log.warning(f"Failed to start xdotool subprocess: {e}")
+
+    def set_position(self, x: int, y: int) -> None:
+        if self._proc is None:
+            return
+        with self._lock:
+            self.x, self.y = x, y
+        self._new_data.set()
+
+    def _loop(self) -> None:
+        while True:
+            self._new_data.wait()
+            self._new_data.clear()
+            with self._lock:
+                x, y = self.x, self.y
+            try:
+                if self._proc and self._proc.stdin:
+                    self._proc.stdin.write(f"mousemove {x} {y}\n")
+                    self._proc.stdin.flush()
+            except Exception:
+                pass
+
+async_mouse = AsyncMouse()
 
 # ===========================================================================
 # ── CONFIGURATION ─────────────────────────────────────────────────────────
@@ -401,19 +424,6 @@ class DisplayManager:
             if new_rotation == 0 and h > w:
                 new_rotation = 90
             
-            # If we still resolved 0, but the current rotation is already set 
-            # to 90 (e.g. via DISPLAY_ORIENTATION fallback), preserve the fallback.
-            if new_rotation == 0 and self.rotation != 0:
-                new_rotation = self.rotation
-
-        # Wayland geometry bug: under XWayland, the reported dimensions might
-        # STILL be landscape (w > h) even if the screen is physically portrait.
-        # If we successfully resolved a portrait rotation, enforce that h > w.
-        if abs(new_rotation) == 90 and w > h:
-            w, h = h, w
-
-        # xrandr already reports swapped dimensions when the display is rotated,
-        # so w/h from the overlay are the "visual" dims — use them directly.
         changed = False
         with self._lock:
             if w != self.target_width or h != self.target_height or new_rotation != self.rotation:
@@ -844,12 +854,7 @@ class GestureProcessor:
         self._x_history: deque[float] = deque(maxlen=SWIPE_HISTORY_LEN)
         self._swipe_cooldown: int     = 0
 
-        # OS mouse controller (pynput) — None when pynput is unavailable or disabled
-        self._mouse = (
-            _MouseController()
-            if (_PYNPUT_AVAILABLE and ENABLE_SYSTEM_MOUSE)
-            else None
-        )
+        self._mouse = async_mouse
         self._prev_cursor_state: str = "MOVE"
         
         # 5. Auto-Calibration for REFERENCE_SIZE
@@ -1036,10 +1041,10 @@ class GestureProcessor:
             depth_z=depth_z,        # depth ratio for skeleton scaling
         )
 
-        # ── 8. OS mouse control (pynput) ──────────────────────────────────
+        # ── 8. OS mouse control (xdotool) ──────────────────────────────────
         if self._mouse is not None:
-            # Move the system cursor every frame
-            self._mouse.position = (screen_x, screen_y)
+            # Move the system cursor asynchronously so it never blocks the camera loop
+            self._mouse.set_position(screen_x, screen_y)
             # Fire a single left-click only on the MOVE → CLICK transition
             if cursor_state == "CLICK" and self._prev_cursor_state != "CLICK":
                 def _inject_click():
