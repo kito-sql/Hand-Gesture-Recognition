@@ -1336,7 +1336,7 @@ def _camera_loop_legacy(
                     curr_pts, status, err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray_full, prev_pts, None, **LK_PARAMS)
                     
                     valid_points = status is not None and np.sum(status) >= 10
-                    if valid_points and miss_streak < DWELL_SKIP_TARGET:
+                    if valid_points and skip_ctr <= DWELL_SKIP_TARGET:
                         status_mask = (status == 1).flatten()
                         deltas = curr_pts[status_mask] - prev_pts[status_mask]
                         
@@ -1357,7 +1357,7 @@ def _camera_loop_legacy(
                                 h, w = frame.shape[:2]
                                 flow_lms = [FlowLandmark(float(pt[0][0])/w, float(pt[0][1])/h) for pt in rigid_pts]
                                 processor.process(flow_lms)
-                                miss_streak += 1
+                                miss_streak = 0
                                 flow_successful = True
                 
                 if flow_successful:
@@ -1379,8 +1379,8 @@ def _camera_loop_legacy(
                     pts_y = prev_pts[:, 0, 1]
                     min_x, max_x = np.min(pts_x), np.max(pts_x)
                     min_y, max_y = np.min(pts_y), np.max(pts_y)
-                    margin_x = (max_x - min_x) * 0.5
-                    margin_y = (max_y - min_y) * 0.5
+                    margin_x = max((max_x - min_x) * 0.5, 60.0)
+                    margin_y = max((max_y - min_y) * 0.5, 60.0)
                     
                     roi_x0 = max(0, int(min_x - margin_x))
                     roi_y0 = max(0, int(min_y - margin_y))
@@ -1430,7 +1430,8 @@ def _camera_loop_legacy(
                     processor.process(full_lms)
                 else:
                     miss_streak += 1
-                    processor.reset()
+                    if miss_streak >= MISS_TOLERANCE_FRAMES:
+                        processor.reset()
                     
                     # Reset tracking so next frame searches the full screen
                     prev_pts = None
@@ -1580,7 +1581,7 @@ def _camera_loop_tasks(
                     curr_pts, status, err = cv2.calcOpticalFlowPyrLK(prev_gray, curr_gray_full, prev_pts, None, **LK_PARAMS)
                     
                     valid_points = status is not None and np.sum(status) >= 10
-                    if valid_points and miss_streak < DWELL_SKIP_TARGET:
+                    if valid_points and skip_ctr <= DWELL_SKIP_TARGET:
                         status_mask = (status == 1).flatten()
                         deltas = curr_pts[status_mask] - prev_pts[status_mask]
                         
@@ -1601,7 +1602,7 @@ def _camera_loop_tasks(
                                 h, w = frame.shape[:2]
                                 flow_lms = [FlowLandmark(float(pt[0][0])/w, float(pt[0][1])/h) for pt in rigid_pts]
                                 processor.process(flow_lms)
-                                miss_streak += 1
+                                miss_streak = 0
                                 flow_successful = True
                 
                 if flow_successful:
@@ -1621,8 +1622,8 @@ def _camera_loop_tasks(
                     min_x, max_x = np.min(pts_x), np.max(pts_x)
                     min_y, max_y = np.min(pts_y), np.max(pts_y)
                     
-                    margin_x = (max_x - min_x) * 0.5
-                    margin_y = (max_y - min_y) * 0.5
+                    margin_x = max((max_x - min_x) * 0.5, 60.0)
+                    margin_y = max((max_y - min_y) * 0.5, 60.0)
                     
                     roi_x0 = max(0, int(min_x - margin_x))
                     roi_y0 = max(0, int(min_y - margin_y))
@@ -1673,7 +1674,8 @@ def _camera_loop_tasks(
                     processor.process(full_lms)
                 else:
                     miss_streak += 1
-                    processor.reset()
+                    if miss_streak >= MISS_TOLERANCE_FRAMES:
+                        processor.reset()
                     
                     # Reset tracking so next frame searches the full screen
                     prev_pts = None

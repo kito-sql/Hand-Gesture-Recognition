@@ -268,10 +268,6 @@ class OverlayWindow(QWidget):
         self._ghost_protect:      int   = 0     # frames to ignore hand_detected=False after click
         self._new_data:           bool  = False # track if new data arrived
 
-        # Background-adaptive skeleton colours (updated each paint cycle)
-        self._bg_luminance: float = 0.0   # 0 = black, 1 = white
-        self._bg_sample_timer: int = 0    # throttle expensive screen grabs
-
 
         # ── WebSocket ─────────────────────────────────────────────────────
         self._ws = _WSThread()
@@ -361,11 +357,6 @@ class OverlayWindow(QWidget):
     # ------------------------------------------------------------------
 
     def _tick(self) -> None:
-        # Throttle background sampling to every 30 frames
-        self._bg_sample_timer += 1
-        if self._bg_sample_timer > 30:
-            self._bg_sample_timer = 0
-            self._bg_luminance = self._sample_bg_luminance(self.width(), self.height())
 
         # Ghost-protect: ignore hand_detected=False for a few frames after a click.
         # The xdotool click can briefly disrupt MediaPipe, causing a spurious reset()
@@ -390,9 +381,11 @@ class OverlayWindow(QWidget):
             self._click_pulse = max(0.0, self._click_pulse - 0.08)
             animating = True
 
-        if animating or self._new_data:
+        # Only update if we're animating, or if we have new data AND we're actually visible
+        if animating or (self._new_data and self._fade_alpha >= 0.01):
             self.update()  # schedule repaint
-            self._new_data = False
+            
+        self._new_data = False
 
     # ------------------------------------------------------------------
     # Painting
@@ -423,63 +416,7 @@ class OverlayWindow(QWidget):
         """
         return QPointF((1.0 - norm_x) * w, norm_y * h)
 
-    # ------------------------------------------------------------------
-    # Background-adaptive colour helpers
-    # ------------------------------------------------------------------
 
-    def _sample_bg_luminance(self, w: int, h: int) -> float:
-        """
-        Grab a small patch of the screen beneath the hand landmarks and return
-        the perceived luminance (0 = very dark, 1 = very bright).
-        We sample via the desktop window (winId 0) to look *under* this
-        transparent overlay.
-        """
-        if not self._landmarks:
-            return self._bg_luminance
-
-        screen = QApplication.primaryScreen()
-        if screen is None:
-            return self._bg_luminance
-
-        # Compute bounding box of the hand in screen pixels
-        xs = [(1.0 - lm[0]) * w for lm in self._landmarks]
-        ys = [lm[1] * h         for lm in self._landmarks]
-        cx = int(sum(xs) / len(xs))
-        cy = int(sum(ys) / len(ys))
-
-        # Grab a 60×60 region centred on the hand palm
-        size   = 60
-        grab_x = max(0, cx - size // 2)
-        grab_y = max(0, cy - size // 2)
-
-        # grabWindow(0) captures the root window — everything under the overlay
-        pix = screen.grabWindow(0, grab_x, grab_y, size, size)
-        img = pix.toImage().convertToFormat(QImage.Format_RGB32)
-
-        total_lum = 0.0
-        count     = 0
-        step      = 10   # sample every 10th pixel for speed
-        for py in range(0, img.height(), step):
-            for px in range(0, img.width(), step):
-                rgb = img.pixel(px, py)
-                r   = (rgb >> 16) & 0xFF
-                g   = (rgb >>  8) & 0xFF
-                b   =  rgb        & 0xFF
-                # Perceptual luminance (ITU-R BT.709)
-                total_lum += 0.2126 * r + 0.7152 * g + 0.0722 * b
-                count     += 1
-
-        return (total_lum / count / 255.0) if count else self._bg_luminance
-
-    def _get_adaptive_skeleton_colors(self):
-        """
-        Returns (dot_color, glow_color, line_color) based on background
-        luminance so the skeleton always contrasts with the background.
-        """
-        if self._bg_luminance > 0.45:   # light background → use dark skeleton
-            return _DOT_COLOR_LIGHT, _GLOW_COLOR_LIGHT, _LINE_COLOR_LIGHT
-        else:                           # dark background  → use light skeleton
-            return _DOT_COLOR_DARK,  _GLOW_COLOR_DARK,  _LINE_COLOR_DARK
 
     # ------------------------------------------------------------------
     # Skeleton drawing
@@ -514,7 +451,7 @@ class OverlayWindow(QWidget):
         # depth_z=0.5 (far) → scale ≈ 2.5x  (bigger for visibility)
         # depth_z=1.0 (cal) → scale = 1.0x   (baseline)
         # depth_z=2.0 (close)→ scale ≈ 0.4x  (smaller, less intrusive)
-        TARGET_SKEL_SIZE = 1   # Tune this to control overall hand size
+        TARGET_SKEL_SIZE = 1.6   # Tune this to control overall hand size
         SKELETON_SCALE = TARGET_SKEL_SIZE / max(0.5, self._depth_z) ** 1.3
 
         def clamp(v: float, lo: float, hi: float) -> float:
